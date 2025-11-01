@@ -43,6 +43,13 @@ interface WorkerResult {
   content: string;
 }
 
+const MAX_WORKER_ATTEMPTS = 2;
+const WORKER_RETRY_BACKOFF_MS = 1200;
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function initialFailureResponse(error: string): SimulationResponse {
   return {
     mode: "parallel",
@@ -137,42 +144,70 @@ export async function POST(request: Request) {
       );
 
       const workerPromise = (async (): Promise<WorkerResult> => {
-        try {
-          const content = await callOpenRouter(
-            [
-              {
-                role: "system",
-                content: `You are ${workerId}, tasked with writing the full business plan alone. ${PARALLEL_INSTRUCTIONS}`,
-              },
-              { role: "user", content: `Mission Brief:\n${mission}` },
-            ],
-            { temperature: 0.75, maxTokens: 900 }
-          );
+        let attempt = 0;
+        let lastError: unknown = null;
 
-          timeline.push(
-            createEvent(
-              workerId,
-              "worker",
-              "Completed solo business plan.",
-              "complete",
-              Date.now() - start
-            )
-          );
+        while (attempt < MAX_WORKER_ATTEMPTS) {
+          attempt += 1;
+          try {
+            const content = await callOpenRouter(
+              [
+                {
+                  role: "system",
+                  content: `You are ${workerId}, tasked with writing the full business plan alone. ${PARALLEL_INSTRUCTIONS}`,
+                },
+                { role: "user", content: `Mission Brief:\n${mission}` },
+              ],
+              { temperature: 0.75, maxTokens: 900 }
+            );
 
-          return { workerId, content };
-        } catch (error) {
-          const message = toErrorMessage(error);
-          timeline.push(
-            createEvent(
-              workerId,
-              "worker",
-              `Error encountered: ${message}`,
-              "complete",
-              Date.now() - start
-            )
-          );
-          throw new Error(`${workerId} failed: ${message}`);
-        }
+            const retrySuffix = attempt > 1 ? ` (after retry ${attempt - 1})` : "";
+            timeline.push(
+              createEvent(
+                workerId,
+                "worker",
+                `Completed solo business plan${retrySuffix}.`,
+                "complete",
+                Date.now() - start
+              )
+            );
+
+            return { workerId, content };
+          } catch (error) {
+            lastError = error;
+            const message = toErrorMessage(error);
+            const elapsed = Date.now() - start;
+            const attemptLabel = `Attempt ${attempt} failed: ${message}`;
+
+            timeline.push(
+              createEvent(
+                workerId,
+                "worker",
+                attemptLabel,
+                attempt >= MAX_WORKER_ATTEMPTS ? "complete" : "progress",
+                elapsed
+              )
+            );
+
+            if (attempt >= MAX_WORKER_ATTEMPTS) {
+              throw new Error(`${workerId} failed: ${message}`);
+            }
+
+            timeline.push(
+              createEvent(
+                workerId,
+                "worker",
+                "Retrying after transient failure...",
+                "progress",
+                Date.now() - start
+              )
+            );
+
+            await wait(WORKER_RETRY_BACKOFF_MS);
+          }
+    }
+
+    throw new Error(`${workerId} failed: ${toErrorMessage(lastError)}`);
       })();
 
       workerPromises.push(workerPromise);
